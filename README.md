@@ -1,238 +1,181 @@
-# AI Command Center
+# AI Command Center｜AI 任務中控
 
-以 LINE 作為入口的個人 AI 任務指揮中心，同時作為 AI Application / Backend / Data Engineering 作品集專案。
+> **Python Backend × AI Application × PostgreSQL × Background Execution**
 
-## 目前已完成功能
+以 LINE 作為自然語言任務入口，透過 FastAPI 驗證 Webhook、將 Task 持久化到 PostgreSQL，快速 ACK 後交由背景 Worker 執行 OpenAI 任務，最後保存結果並回傳 LINE 通知。
 
-- FastAPI API 服務
-- `/health` 健康檢查
-- `/ready` 資料庫就緒檢查
-- LINE Webhook HMAC-SHA256 簽章驗證
-- LINE 文字訊息解析
-- AI Skill Market Intelligence 任務路由
-- 高風險操作人工審核機制
-- SQLAlchemy 任務持久化與狀態生命週期
-- OpenAI Responses API 任務執行
-- LINE ACK / DONE / FAILED / ACTION_REQUIRED 通知
-- Webhook 端到端任務流程
-- PostgreSQL Production Runtime
-- Docker / Docker Compose
-- 背景任務執行架構
-- Worker 獨立 Database Session
-- Task Atomic Claim，避免重複 Worker 執行
-- LINE Webhook 快速回應，不等待 AI 任務完成
-- 重複 Webhook Delivery 防護
-- Versioned SQL Migration
-- `source_user_id` 任務來源識別
+目前狀態：**Family Alpha / Real E2E Verified / Development Paused for Skill Consolidation**
 
-## 系統流程
+---
 
-LINE 收到訊息後：
+## 問題定義｜Problem
+
+外部訊息接入 AI API 看似簡單，但實際系統需要處理：
+
+- Webhook 來源是否可信；
+- 同一事件重複 Delivery 時不能重複建立任務；
+- AI 執行時間較長，Webhook 不能同步等待；
+- 任務狀態、結果與錯誤需要可追蹤；
+- 多個 Worker 同時執行時，同一 Task 只能被成功 Claim 一次；
+- Background Worker 不應沿用 Web Request 的 Database Session；
+- AI provider、通知渠道與背景執行機制需要保持清楚邊界。
+
+本專案將這些問題整理為一條可驗證的 Task Lifecycle，而不是把 Webhook 直接綁在一次模型呼叫上。
+
+---
+
+## 系統架構｜Architecture
 
 ```text
-LINE
+LINE User
   ↓
-Webhook 驗證
+LINE Messaging API
   ↓
-解析訊息
+HTTPS Webhook
   ↓
-建立 Task
+HMAC-SHA256 Signature Verification
   ↓
-回覆 ACK
+Event Parsing / Command Router
+  ↓
+PostgreSQL Task Persistence
+  ↓
+LINE ACK
   ↓
 JobDispatcher
   ↓
 Background Worker
   ↓
-OpenAI 執行
+Atomic Task Claim
   ↓
-更新 Task 狀態
+OpenAI Responses API
+  ↓
+Persist Result / Audit Event
+  ↓
+COMPLETED / FAILED
   ↓
 LINE DONE / FAILED
-
 ```
 
-Webhook 不需要等待 AI 工作完成，因此可以快速回覆 LINE。
+Webhook 在 Task 成功持久化後即可快速回覆 ACK，不等待 AI 任務完成。
 
-## Background Execution
+---
 
-目前 Local Runtime 使用 `ThreadPoolExecutor` 執行背景工作。
+## 核心工程設計｜Key Engineering Decisions
 
-背景 Worker 數量由以下環境變數控制：
+### 1. Webhook 驗證與快速 ACK
 
-```env
-BACKGROUND_MAX_WORKERS=4
-```
+LINE Webhook 先透過 **HMAC-SHA256** 驗證來源，再解析事件並建立 Task。  
+Task 持久化後立即回覆 ACK，將長時間 AI 工作移出 request lifecycle。
 
-預設值為 `4`。
+### 2. Persistent Task Lifecycle
 
-背景執行流程：
+Task 狀態以 PostgreSQL 保存並留下 audit event：
 
 ```text
-Webhook
+RECEIVED
   ↓
-建立 Task
+RUNNING
   ↓
-ACK
-  ↓
-JobDispatcher.dispatch(task_id)
-  ↓
-Background Worker
-  ↓
-取得並 Claim Task
-  ↓
-RECEIVED → RUNNING
-  ↓
-執行 AI 任務
-  ↓
-RUNNING → COMPLETED / FAILED
-  ↓
-LINE DONE / FAILED
+COMPLETED / FAILED
 ```
 
-Dispatcher 只傳遞 `task_id`。
+系統同時保留需要人工處理時使用的 `WAITING_APPROVAL` 狀態。
 
-Worker 會自行建立 Database Session，避免 Webhook Request Session 被背景執行緒重複使用。
+### 3. Idempotency
 
-這個邊界設計讓未來可以將 Local Dispatcher 替換成 Cloud Tasks、Pub/Sub 或其他 Durable Queue，而不需要重寫核心 Task Worker。
+`line_message_id` 使用唯一性約束，避免 LINE 重複 Delivery 造成同一訊息被重複建立與執行。
 
-## 本機開發
+### 4. Atomic Claim
 
-先由 `.env.example` 建立本機 `.env`：
+Background Worker 執行前先在資料庫層 Claim Task。  
+只有成功 Claim 的 Worker 能將 Task 從 `RECEIVED` 推進到 `RUNNING`，降低並行執行下的重複工作風險。
+
+### 5. Worker Owns Its Database Session
+
+`JobDispatcher` 僅傳遞 `task_id`。  
+Worker 自行建立與關閉 Database Session，避免 Webhook Request Session 跨 Thread 共用。
+
+### 6. Dispatcher Abstraction
+
+目前 local runtime 使用 `ThreadPoolExecutor`，但 Worker 與 Dispatcher 之間透過明確介面分離：
+
+```text
+JobDispatcher
+    ↓
+TaskJobWorker
+```
+
+未來若真實需求需要 durable delivery，可替換為外部 Queue，而不必重寫核心 Task Worker。
+
+---
+
+## Verified Evidence｜已驗證成果
+
+- FastAPI application runtime
+- `GET /health`
+- `GET /ready`
+- LINE Webhook HMAC-SHA256 signature verification
+- LINE event parsing / routing
+- PostgreSQL Task persistence / lifecycle / audit events
+- Duplicate Webhook Delivery protection
+- JobDispatcher + local background worker
+- Worker-owned Database Session
+- Atomic Task Claim
+- OpenAI Responses API integration
+- LINE ACK / DONE / FAILED / ACTION_REQUIRED notifications
+- Docker / Docker Compose
+- Versioned SQL migration
+- Application tests + PostgreSQL integration tests in GitHub Actions
+- **Real LINE → HTTPS Webhook → FastAPI → PostgreSQL → Background Worker → OpenAI → LINE E2E PASS**
+- Latest verified Task reached **COMPLETED**
+
+Latest verified main reference: `df615df` — runtime lifecycle hardening + lean CI.
+
+---
+
+## 技術棧｜Tech Stack
+
+**Backend**  
+`Python` · `FastAPI` · `SQLAlchemy`
+
+**Data**  
+`PostgreSQL`
+
+**AI / Integration**  
+`OpenAI Responses API` · `LINE Messaging API` · `HMAC-SHA256`
+
+**Execution / Delivery**  
+`ThreadPoolExecutor` · `Docker` · `Docker Compose` · `GitHub Actions`
+
+**Engineering Concepts**  
+`Idempotency` · `Task Lifecycle` · `Atomic Claim` · `Concurrency Control` · `Resource Ownership` · `Versioned Migration`
+
+---
+
+## 本機執行｜Local Development
+
+由 `.env.example` 建立本機 `.env`：
 
 ```powershell
 Copy-Item .env.example .env
-```
-
-安裝專案與開發依賴：
-
-```powershell
 python -m pip install -e ".[dev]"
-```
-
-一般測試：
-
-```powershell
 pytest -q
 ```
 
-`.env` 包含本機憑證與 API Key，不可提交至 Git。
-
-## PostgreSQL Integration Test
-
-PostgreSQL Integration Test 使用專用資料庫：
-
-```text
-ai_command_center_test
-```
-
-啟動測試資料庫：
+PostgreSQL integration test 使用專用測試資料庫：
 
 ```powershell
 docker compose -f docker-compose.test.yml up -d
-```
-
-設定：
-
-```powershell
 $env:POSTGRES_TEST_DATABASE_URL="postgresql+psycopg://postgres:postgres@localhost:55432/ai_command_center_test"
-```
-
-執行：
-
-```powershell
 pytest -q
-```
-
-Integration Test 具有資料庫安全防護：
-
-- 未設定 `POSTGRES_TEST_DATABASE_URL` 時自動 Skip
-- 必須使用 PostgreSQL
-- Database Name 必須為 `ai_command_center_test`
-- 如果指向其他資料庫，測試會拒絕執行 destructive operation
-
-使用完成後：
-
-```powershell
 docker compose -f docker-compose.test.yml down
 ```
 
-不要使用 `-v`，除非確定要刪除相關 Volume。
-
-## Database Migration
-
-目前使用 Versioned SQL Migration。
-
-本次 Schema Migration：
-
-```text
-migrations/20260817_add_source_user_id.sql
-```
-
-內容使用：
-
-```sql
-ADD COLUMN IF NOT EXISTS
-```
-
-因此可以安全重複執行。
-
-### 全新資料庫
-
-如果 PostgreSQL Database 是全新建立，可以直接：
+Runtime：
 
 ```powershell
 docker compose up -d --build
-```
-
-Application 會依目前 SQLAlchemy Model 建立 Schema。
-
-### 既有資料庫
-
-如果資料庫是在 `source_user_id` 加入之前建立，必須先 Migration，再啟動新版 Application。
-
-先啟動 Database：
-
-```powershell
-docker compose up -d db
-```
-
-執行 Migration：
-
-```powershell
-Get-Content migrations/20260817_add_source_user_id.sql |
-    docker compose exec -T db psql `
-        -v ON_ERROR_STOP=1 `
-        -U postgres `
-        -d ai_command_center
-```
-
-Migration 成功後才啟動新版 Application：
-
-```powershell
-docker compose up -d --build app
-```
-
-新版 Application 不應在舊 Database Migration 尚未成功時直接啟動。
-
-## Docker
-
-啟動：
-
-```powershell
-docker compose up -d --build
-```
-
-查看狀態：
-
-```powershell
 docker compose ps
-```
-
-查看 Application Log：
-
-```powershell
-docker compose logs app --tail 50
 ```
 
 主要 Endpoint：
@@ -243,37 +186,38 @@ GET  /ready
 POST /webhooks/line
 ```
 
-停止：
+---
 
-```powershell
-docker compose down
-```
+## 專案邊界｜Current Boundary
 
-## 下一階段
+目前 Local Background Execution 使用 `ThreadPoolExecutor`。
 
-目前 Local Background Execution 已完成。
+這個版本**沒有宣稱**：
 
-下一階段將評估把 `LocalJobDispatcher` 替換成具備 Durable Delivery 能力的外部 Queue，例如：
-
-- Google Cloud Tasks
-- Google Pub/Sub
-- Redis Queue
-- RabbitMQ
-
-現有：
-
-```text
-JobDispatcher
-    ↓
-TaskJobWorker
-```
-
-介面會保留，因此更換 Queue Backend 時不需要重寫核心 AI 任務執行邏輯。
-
-後續 Production 能力可再加入：
-
-- Retry Policy
+- Durable Queue / guaranteed delivery
+- Multi-instance high availability
+- Horizontal worker scaling
 - Dead Letter Queue
-- Queue Observability
-- Horizontal Worker Scaling
-- Production Deployment
+- 24/7 cloud production operation
+
+目前開發刻意停在 **Family Alpha + Real E2E Verified**。  
+Queue、retry policy、DLQ、observability 或 horizontal scaling，只有在 Family Alpha 回饋、實際部署需求或明確 JD / portfolio gap 出現時才重新評估。
+
+---
+
+## Portfolio Role｜作品集定位
+
+這個專案主要證明：
+
+> **Python Backend + AI Application Integration：把外部訊息、資料庫、背景執行與 AI provider 串成可追蹤、可驗證的任務生命週期。**
+
+它補足一般單次 Chatbot / API Demo 較少呈現的：
+
+- Webhook security boundary
+- Persistence
+- Idempotency
+- Background execution
+- Concurrency control
+- Database session ownership
+- E2E verification
+- Production-readiness thinking
